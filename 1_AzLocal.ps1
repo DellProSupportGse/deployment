@@ -1,5 +1,5 @@
 # Configure Node & Azure Arc Settings
-# v1.21 - Jim Gandy
+# v1.22 - Jim Gandy
 ### Fill out before running ###
 $N = "AZLNode1"
 $M1 = "Embedded NIC 1"
@@ -24,6 +24,7 @@ try {
     if($X -and $AGW){throw "Specify either Proxy or Arc Gateway, not both."}
     # Network Config
     Get-NetAdapter | ? InterfaceDescription -notmatch NDIS | Set-NetIPInterface -Dhcp Disabled
+    Get-NetAdapter | Where-Object {$_.status -eq "disconnected"} | Disable-NetAdapter
     Get-NetAdapter | ? Status -ne Up | Disable-NetAdapter -Confirm:$false
     if((Get-NetIPAddress -InterfaceAlias $M1 -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress -notcontains $MI){
         New-NetIPAddress -InterfaceAlias $M1 -IPAddress $MI -PrefixLength $P -DefaultGateway $GW -ErrorAction Stop -Confirm:$false
