@@ -1,8 +1,6 @@
 # Configure Node & Azure Arc Settings
-# v1.20
-#By: Jim Gandy
-### Fill out this section before you run it :)###
-
+# v1.21 - Jim Gandy
+### Fill out before running ###
 $N = "AZLNode1"
 $M1 = "Embedded NIC 1"
 $MI = "192.168.1.101"
@@ -15,59 +13,60 @@ $S = "YourSubscriptionID"
 $R = "YourResourceGroupName"
 $Z = "eastus"
 $T = "YourTenantID"
-$AGW = "" #Add you ARC gateway
-$X = "" # Leave this blank if no proxy is required and DO NOT USE if using ARC Gateway
-$TV = "" # Populate this field if you need a specific version https://learn.microsoft.com/en-us/azure/azure-local/release-information-23h2?view=azloc-2507&tabs=OS-build-25398-xxxx#supported-versions-of-azure-local
-$F = "C:\dell"; New-Item $F -ItemType Directory -Force | Out-Null
-Start-Transcript -Path "$F\Setup-$(Get-Date -Format "yyyyMMdd-HHmmss").txt" -Append
+$AGW = "" # Arc Gateway name
+$X = "" # Proxy; do not use with Arc Gateway
+$TV = "" # Target solution version
+$F = "C:\Dell"
+New-Item $F -ItemType Directory -Force | Out-Null
+Start-Transcript "$F\Setup-$(Get-Date -Format yyyyMMdd-HHmmss).txt" -Append
 
-# Network Config
-Get-NetAdapter | ? InterfaceDescription -inotmatch "NDIS" | Set-NetIPInterface -Dhcp Disabled
-Get-NetAdapter | ? status -ne "up" | Disable-NetAdapter -Confirm:$false
-IF((gip $M1).ipv4address.ipaddress -ne $MI){New-NetIPAddress -InterfaceAlias $M1 -IPAddress $MI -PrefixLength $P -DefaultGateway $GW  -ErrorAction SilentlyContinue -Confirm:$false}
-Set-DnsClientServerAddress -InterfaceAlias $M1 -ServerAddresses $D -Confirm:$false
-IF($V -ne ""){Set-NetAdapter -InterfaceAlias $((($M1 -split " ")[0..1] -join " ")+"*") -VlanId $V -Confirm:$false}
-Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
-Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-if ($env:COMPUTERNAME -ne $N) { Rename-Computer -NewName $N -Confirm:$false }
-Set-TimeZone -Id "UTC"
-if($NT){w32tm /config /manualpeerlist:$NT /syncfromflags:MANUAL /reliable:yes /update; Restart-Service w32time; w32tm /resync /nowait; w32tm /query /source}
+try {
+    if($X -and $AGW){throw "Specify either Proxy or Arc Gateway, not both."}
+    # Network Config
+    Get-NetAdapter | ? InterfaceDescription -notmatch NDIS | Set-NetIPInterface -Dhcp Disabled
+    Get-NetAdapter | ? Status -ne Up | Disable-NetAdapter -Confirm:$false
+    if((Get-NetIPAddress -InterfaceAlias $M1 -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress -notcontains $MI){
+        New-NetIPAddress -InterfaceAlias $M1 -IPAddress $MI -PrefixLength $P -DefaultGateway $GW -ErrorAction Stop -Confirm:$false
+    }
+    Set-DnsClientServerAddress -InterfaceAlias $M1 -ServerAddresses ($D -split ',') -Confirm:$false -ErrorAction Stop
+    if($V){Set-NetAdapter -InterfaceAlias ((($M1 -split ' ')[0..1] -join ' ')+'*') -VlanId $V -Confirm:$false}
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' fDenyTSConnections 0
+    Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+    if($env:COMPUTERNAME -ne $N){Rename-Computer -NewName $N -Confirm:$false -ErrorAction Stop}
+    Set-TimeZone -Id UTC
+    if($NT){w32tm /config /manualpeerlist:$NT /syncfromflags:MANUAL /reliable:yes /update; Restart-Service w32time; w32tm /resync /nowait; w32tm /query /source}
 
-# Eject CDROM
-IF((Get-WmiObject Win32_CDROMDrive).Drive){(New-Object -ComObject Shell.Application).NameSpace(17).ParseName((Get-WmiObject Win32_CDROMDrive).Drive).InvokeVerb("Eject")}
+    # Eject CDROM
+    Get-CimInstance Win32_CDROMDrive | ? Drive | % {(New-Object -ComObject Shell.Application).NameSpace(17).ParseName($_.Drive).InvokeVerb('Eject')}
 
-# Create Azure Arc Registration Script
-$A = "C:\dell\Arc-Register.ps1"
-$Pp = if ($X) { "-Proxy `"$X`"" } else { "" }
+    # Generate post-reboot registration script
+    $A = "$F\Arc-Register.ps1"
+    $C = @'
+$ErrorActionPreference='Stop'
+Start-Transcript "C:\Dell\Arc-Register-$(Get-Date -Format yyyyMMdd-HHmmss).txt" -Append
+try{
+$p="C:\Dell\Scripts\PreDeploy\Invoke-MonitorClusterlessCau.ps1"
+if(Test-Path $p -PathType Leaf){
+$o=& $p *>&1
+$o|Out-Host
+if(($o|Out-String)-notmatch '\bSucceeded\b' -or ($o|? {$_ -is [System.Management.Automation.ErrorRecord]})){throw "CAU not Succeeded"}
+}else{Write-Host "CAU script missing; skipping check"}
+'@
+    $C += "`nInvoke-AzStackHciArcInitialization -SubscriptionID `"$S`" -ResourceGroup `"$R`" -TenantID `"$T`" -Region `"$Z`" -Cloud AzureCloud"
+    if($AGW){$C += " -ArcGatewayID `"/subscriptions/$S/resourceGroups/$R/providers/Microsoft.HybridCompute/gateways/$AGW`""}
+    if($X){$C += " -Proxy `"$X`""}
+    if($TV){$C += " -TargetSolutionVersion `"$TV`""}
+    $C += @'
 
-if (!($AGW)) {
-$C += @"
-Invoke-AzStackHciArcInitialization -SubscriptionID `"$S`" -ResourceGroup `"$R`" -TenantID `"$T`" -Region `"$Z`" -Cloud "AzureCloud"
-"@}
-if ($AGW) {
-$C += @"
-`$ArcGwId = "/subscriptions/$S/resourceGroups/$R/providers/Microsoft.HybridCompute/gateways/$AGW"
-Invoke-AzStackHciArcInitialization -SubscriptionID `"$S`" -ResourceGroup `"$R`" -TenantID `"$T`" -Region `"$Z`" -Cloud "AzureCloud" -ArcGatewayID `$ArcGwId
-"@}
-if ($TV){
-$C += @"
- -TargetSolutionVersion `"$TV`"
-"@
-}
-$C += @"
-
-Unregister-ScheduledTask -TaskName "DellAzureArcRegist*" -Confirm:`$false
-pause
-"@
-$C | Set-Content $A
-
-# Schedule Task for Azure Arc Registration
-Register-ScheduledTask -TaskName "DellAzureArcRegister" -Trigger (New-ScheduledTaskTrigger -AtLogon) `
-    -Action (New-ScheduledTaskAction -Execute "Powershell.exe" -Argument "-ExecutionPolicy Bypass -File `"$A`"") `
-    -RunLevel Highest -Force
-
-# Reboot
-if ((Read-Host "Ready to reboot? (Y/N)").Trim().ToUpper() -in @("Y", "YES")) {
-    Stop-Transcript
-    Restart-Computer -Force
-} else { Stop-Transcript }
+Unregister-ScheduledTask -TaskName DellAzureArcRegister -Confirm:$false
+}catch{Write-Host $_ -ForegroundColor Red;exit 1}
+finally{Stop-Transcript;pause}
+'@
+    $C | Set-Content $A -ErrorAction Stop
+    # Register at logon
+    Register-ScheduledTask -TaskName DellAzureArcRegister -Trigger (New-ScheduledTaskTrigger -AtLogon) `
+        -Action (New-ScheduledTaskAction -Execute Powershell.exe -Argument "-ExecutionPolicy Bypass -File `"$A`"") `
+        -RunLevel Highest -Force -ErrorAction Stop
+    $Reboot = (Read-Host 'Ready to reboot? (Y/N)').Trim() -in 'Y','YES'
+}finally{Stop-Transcript}
+if($Reboot){Restart-Computer -Force}
